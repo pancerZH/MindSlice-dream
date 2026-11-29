@@ -8,7 +8,7 @@
 
 ```bash
 uv sync                      # 依赖只有 mindslice>=0.2.9 和 markdown-it-py>=3.0，CLI 装在 .venv 里
-cp config.example.toml config.toml   # 再改 workspace、watch.repos 等；config.toml 只在本机，不进 git
+cp config.example.toml config.toml   # 再改 workspace、[watch]（scan、repos、exclude）等；config.toml 只在本机，不进 git
 uv run pytest                # fake harness，不调用真实 LLM，不碰 ~/mindslice
 ```
 
@@ -21,9 +21,9 @@ uv run mindslice-dream run --force     # 无论 gate 结果都启动会话
 uv run mindslice-dream --config other.toml run   # 换一份配置（例如指向工作区副本）
 ```
 
-配置在本机的 `config.toml`（模板是 `config.example.toml`）：工作区、写入模式（默认 `stage`，所有写入暂存待审，用邮件、`mindslice diff` 或 `/mindslice:review` 审阅）、关注的仓库、审阅邮件的收件地址、agy 命令和超时。
+配置在本机的 `config.toml`（模板是 `config.example.toml`）：工作区、写入模式（默认 `stage`，所有写入暂存待审，用邮件、`mindslice diff` 或 `/mindslice:review` 审阅）、关注的仓库（`scan` 目录下一层的 git 仓库，加上 `repos`，去掉 `exclude`；新仓库当晚起就关注）、审阅邮件的收件地址、agy 命令和超时。
 
-每次运行的产物在 `runs/<YYYYMMDD-HHMMSS>/`：`input.json`、`prompt.md`、`stdout.log` / `stderr.log`、`report.md`（dream 写的报告，后面附整卡删除建议和脚本检查）、`drops.json`（有删卡建议时）、`meta.json`（状态、触发原因、问题、resume 命令）。`runs/latest.md` 指向最近一次报告；`state.json` 存 checkpoint，只有检查通过才推进。
+每次运行的产物在 `runs/<YYYYMMDD-HHMMSS>/`：`input.json`、`prompt.md`、`stdout.log` / `stderr.log`、`report.md`（dream 写的报告，后面附没关掉的待办、整卡删除建议和脚本检查）、`drops.json` 和 `todos.json`（dream 写了才有）、`meta.json`（状态、触发原因、问题、resume 命令）。`runs/latest.md` 指向最近一次报告；`state.json` 存 checkpoint，只有检查通过才推进。
 
 ## 先在副本上试
 
@@ -42,8 +42,8 @@ uv run mindslice -w ~/mindslice history --limit 10               # 真实工作�
 
 `config.toml` 的 `[mail] to` 填上自己的邮箱（例如发件账号的 plus 地址 `<账号>+dream@gmail.com`）就会开启；发信和收信用 `account` 指向的 Gmail 账号文件（news-agent 的 `smtp.toml`，只用其中的 host、port、username、password）。
 
-- 夜间运行结束后，如果 staging 里有 dream 的改动，或者运行没有成功，就发一封邮件：每处改动一项，有编号、卡片和 reason，后面附运行报告。逐卡的 diff 默认不发，`[mail] attach_diff = true` 时作为附件发出。待审的改动和上一封完全一样时不重发。
-- 直接回复邮件，写明编号和处理方式，例如"全部批准""批准 1-5，放弃 6""3：把 X 改成 Y 再批准"。没提到的保持待审。
+- 夜间运行结束后，如果 staging 里有 dream 的改动、有还没关掉的待办，或者运行没有成功，就发一封邮件：每处改动一项，有编号、卡片和 reason，后面附运行报告。逐卡的 diff 默认不发，`[mail] attach_diff = true` 时作为附件发出。待审的改动和上一封完全一样、这次也没有新的待办时不重发。
+- 直接回复邮件，写明编号和处理方式，例如"全部批准""批准 1-5，放弃 6""3：把 X 改成 Y 再批准""T3 已处理，T5 不管"。没提到的保持待审。
 - 每 10 分钟的 timer 取回复：一个 agy 会话把回复解读成每个编号的决定，程序执行（修改是先 patch 暂存版本再 apply），然后在同一个线程里回一封确认邮件，修改过的卡附最终文本。
 - 只认这样的回复：引用了那封审阅邮件、从这个账号发出（Gmail 的"已发"标签）、发件人和收件人都是 `to` 的邮箱。发信后又变过的改动不执行。
 
@@ -53,6 +53,15 @@ uv run mindslice-dream mail --send   # 立刻把 staging 里 dream 的改动发�
 ```
 
 每处理一封回复会留下 `runs/<时间>-review/`：`input.json`（回复正文和改动）、`prompt.md`、两个日志、`report.md`（确认邮件的正文）、`meta.json`（决定和执行结果）。
+
+## 待办
+
+dream 发现要用户做的事或拿的主意（证据不明确、查不清的矛盾、要 sudo 或要推送的、要用户选的）写进 `runs/<id>/todos.json`，不写进报告。程序给它们编号 `T1`、`T2`……，没关掉的存在 `state.json` 里，列进报告，所以每封审阅邮件里都有，直到关掉：回复邮件写"T3 已处理"或"T5 不管"，或者用下面的命令。dream 核对后确认已经解决的，附上依据关掉；用户说不管的会传给 dream，它不再提。当前审阅邮件列出的待办还开着时，取回复的 timer 会一直去收邮件。
+
+```bash
+uv run mindslice-dream todos                                  # 列出没关掉的待办
+uv run mindslice-dream todos --close T3 --why "<做了什么>"     # 已处理；不管的加 --dismiss
+```
 
 ## 整卡删除建议
 

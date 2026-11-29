@@ -187,6 +187,10 @@ def evaluate(cfg: dict, state: dict, snap: dict, force: bool = False, now: datet
         # whole-card drop proposals already open, and the cards the user decided to keep (drops.py)
         "drops": {"pending": [d["card"] for d in state.get("drops", {}).get("pending", [])],
                   "kept": state.get("drops", {}).get("kept", [])},
+        # what the user has to do or decide, still open, and what they let go: not to be raised again (todos.py)
+        "todos": {"open": [{"id": t["id"], "text": t["text"]} for t in state.get("todos", {}).get("open", [])],
+                  "dismissed": [{"text": t["text"], "why": t["why"]} for t in state.get("todos", {}).get("closed", [])
+                                if t["outcome"] == "dismissed"]},
         "checkpoint": position(events, checkpoint),
     }
     if triggers and (neighbors := semantic_neighbors(cfg, list(writes), full_sweep)) is not None:

@@ -17,7 +17,7 @@ from markdown_it import MarkdownIt
 from mindslice import MindSliceError, Workspace
 from mindslice.model.card import qualify_refs
 
-from . import gate, mail, session
+from . import gate, mail, session, todos
 
 PROMPT = Path(__file__).resolve().parents[2] / "prompts" / "review.md"
 REVIEW_PREFIX = "[dream-review]"
@@ -26,9 +26,9 @@ OUTCOMES = {"applied": "已生效", "modified": "修改后生效", "discarded": 
 HANDLED = ("applied", "modified", "discarded")
 
 HOWTO_EXAMPLES = '全部批准\n批准 1-5，放弃 6\n3：把"旧的说法"改成"新的说法"再批准'
-HOWTO = ("直接回复这封邮件，写明编号和怎么处理，例如：\n"
-         + "\n".join(f"  {line}" for line in HOWTO_EXAMPLES.splitlines())
-         + "\n没提到的保持待审。修改后直接生效，确认邮件里会给出最终文本。")
+TODO_EXAMPLE = "T3 已处理，T5 不管"
+HOWTO_TAIL = "没提到的保持待审。修改后直接生效，确认邮件里会给出最终文本。"
+TODO_TAIL = "T 开头的是要你处理的事（见运行报告里的「需要你处理的事」）：写「已处理」或「不管」就关掉，不管的 dream 以后不再提。"
 SUPERSEDED = "这封审阅邮件已经被更新的一封取代：{subject}。这次回复里的决定没有执行，请回复最新那封。"
 
 MD = MarkdownIt("commonmark", {"html": False}).enable(["table", "strikethrough"])
@@ -190,12 +190,21 @@ def diff_text(n: int, it: dict) -> str:
     return "\n".join(lines)
 
 
+def howto(items: bool, todos_open: bool) -> tuple[str, str]:
+    """How to reply: the examples and the notes under them, for what this mail lists."""
+    examples = [*(HOWTO_EXAMPLES.splitlines() if items else []), *([TODO_EXAMPLE] if todos_open else [])]
+    tail = "".join([*([HOWTO_TAIL] if items else []), *([TODO_TAIL] if todos_open else [])])
+    return "\n".join(examples), tail
+
+
 def review_mail(run_id: str, status: str, items: list[dict], others: int, report: str,
-                diffs: bool = False) -> tuple[str, str, str, tuple[str, str] | None]:
+                diffs: bool = False, todos_open: int = 0) -> tuple[str, str, str, tuple[str, str] | None]:
     """Subject, plain text, rendered HTML and, with diffs, the attachment (file name, text) of the mail that lists
-    the pending changes by number, or reports a failed run. The per-card diffs go only into the attachment."""
-    subject = f"[{mail.SUBJECT_TAG} {run_id}] " + (f"{len(items)} 处改动待审" if items else status)
-    if items and status != "ok":
+    the pending changes by number and says how to close the open todos (the report lists them), or reports a failed
+    run. The per-card diffs go only into the attachment."""
+    waits = [*([f"{len(items)} 处改动待审"] if items else []), *([f"{todos_open} 件事待处理"] if todos_open else [])]
+    subject = f"[{mail.SUBJECT_TAG} {run_id}] " + ("，".join(waits) if waits else status)
+    if waits and status != "ok":
         subject += f" · {status}"
     status_line = f"MindSlice dream {run_id}：" + ("运行正常。" if status == "ok"
                                                   else f"运行没有成功（{status}），checkpoint 没有推进，下次重来。")
@@ -203,15 +212,19 @@ def review_mail(run_id: str, status: str, items: list[dict], others: int, report
     html_parts = [f'<p>{html.escape(status_line)}</p>' if status == "ok"
                   else f'<div class="warn">{html.escape(status_line)}</div>']
     attachment = None
-    if items:
-        intro = (f"staging 里有 {len(items)} 处 dream 的改动等你审阅（包括以前没处理完的），这封邮件取代之前的审阅邮件。"
-                 "回复时用下面清单里的编号。")
-        head += [intro, HOWTO]
+    if items or todos_open:
+        intro = " ".join([
+            *([f"staging 里有 {len(items)} 处 dream 的改动等你审阅（包括以前没处理完的），回复时用下面清单里的编号。"]
+              if items else []),
+            *([f"有 {todos_open} 件事要你处理（T 开头的编号，见运行报告里的「需要你处理的事」）。"] if todos_open else []),
+            "这封邮件取代之前的审阅邮件。"])
+        examples, tail = howto(bool(items), bool(todos_open))
+        head += [intro, "直接回复这封邮件，写明编号和怎么处理，例如：\n"
+                 + "\n".join(f"  {line}" for line in examples.splitlines()) + f"\n{tail}"]
         html_parts += [
             f"<p>{html.escape(intro)}</p>",
             '<div class="howto"><div>直接回复这封邮件，写明编号和怎么处理，例如：</div>'
-            f'<pre>{html.escape(HOWTO_EXAMPLES)}</pre>'
-            '<div>没提到的保持待审。修改后直接生效，确认邮件里会给出最终文本。</div></div>',
+            f'<pre>{html.escape(examples)}</pre><div>{html.escape(tail)}</div></div>',
         ]
         if diffs:
             attachment = (f"dream-{run_id}-diff.txt", "\n\n".join(diff_text(n, it) for n, it in enumerate(items, 1)) + "\n")
@@ -235,36 +248,41 @@ def review_mail(run_id: str, status: str, items: list[dict], others: int, report
     return subject, "\n\n".join(parts) + "\n", html_page(subject, "\n".join(html_parts)), attachment
 
 
-def notify(cfg: dict, run_id: str, status: str, report: Path | None, force: bool = False) -> str:
-    """After a run, with the lock held: mail the dream's pending changes, or the failed run. Returns what happened.
+def notify(cfg: dict, run_id: str, status: str, report: Path | None, force: bool = False,
+           new_todos: bool = False) -> str:
+    """After a run, with the lock held: mail the dream's pending changes and open todos, or the failed run. Returns
+    what happened.
 
-    Not sent when the run is ok and nothing is pending, or (unless forced) when the last review mail listed exactly
-    the same staged versions."""
+    Not sent when the run is ok and nothing is pending or open, or (unless forced, or the run added a todo) when the
+    last review mail listed exactly the same staged versions."""
     if not cfg["mail"]["to"]:
         return "off"
     try:  # whatever goes wrong here must not cost the run its record
         items, others = staged_items(cfg)
         state = gate.load_state(cfg["paths"]["state"])
+        open_todos = [t["id"] for t in state.get("todos", {}).get("open", [])]
         box = state.setdefault("mail", {})
         current = box.get("review")
         mailed = [(i["id"], i["sha256"], i.get("change_ids")) for i in (current or {}).get("items", []) if i["state"] == "pending"]
-        if status == "ok" and (not items or (not force and [(i["id"], i["sha256"], i["change_ids"]) for i in items] == mailed)):
+        same = [(i["id"], i["sha256"], i["change_ids"]) for i in items] == mailed
+        if status == "ok" and (not (items or open_todos) or (not force and not new_todos and same)):
             return "not needed"
         text = report.read_text(encoding="utf-8") if report and report.exists() else ""
         subject, body, page, attachment = review_mail(
-            run_id, status, items, others, text, cfg["mail"].get("attach_diff", False))
+            run_id, status, items, others, text, cfg["mail"].get("attach_diff", False), len(open_todos))
         msg = mail.compose(cfg, subject, body, page, attachment=attachment)
         mail.send(cfg, msg)
     except Exception as e:
         return f"failed: {type(e).__name__}: {e}"
-    if items:  # a mail without items (a failed run) leaves the current review as it is
+    if items or open_todos:  # a mail with neither (a failed run) leaves the current review as it is
         if current:
             box["superseded"] = (box.get("superseded", []) + [current["message_id"]])[-30:]
         box["review"] = {"message_id": str(msg["Message-ID"]), "subject": subject, "run_id": run_id,
                          "sent": session.now_iso(),
                          "items": [{"n": n, "id": it["id"], "sha256": it["sha256"], "change_ids": it["change_ids"],
                                     "state": "pending"}
-                                   for n, it in enumerate(items, 1)]}
+                                   for n, it in enumerate(items, 1)],
+                         "todos": open_todos}
         gate.save_state(cfg["paths"]["state"], state)
     return f"sent: {subject}"
 
@@ -283,10 +301,13 @@ def send_now(cfg: dict) -> str:
 
 
 def waiting(cfg: dict) -> bool:
-    """Whether the current review mail still lists a change that is staged as it was mailed."""
-    review = gate.load_state(cfg["paths"]["state"]).get("mail", {}).get("review")
+    """Whether the current review mail still lists a change that is staged as it was mailed, or a todo still open."""
+    state = gate.load_state(cfg["paths"]["state"])
+    review = state.get("mail", {}).get("review")
     if not review:
         return False
+    if set(review.get("todos", [])) & {t["id"] for t in state.get("todos", {}).get("open", [])}:
+        return True
     staged = {it["id"]: it["staged_sha256"] for it in gate.mindslice_json(cfg, "diff")["items"]}
     return any(i["state"] == "pending" and staged.get(i["id"]) == i["sha256"] for i in review["items"])
 
@@ -315,7 +336,7 @@ def poll(cfg: dict) -> list[str]:
         for msg in mail.fetch(cfg, days, skip=set(box.get("handled", []))):
             refs = set(mail.ids(msg["References"], msg["In-Reply-To"]))
             if review["message_id"] in refs:
-                answer, line = handle(cfg, review, msg)
+                answer, line = handle(cfg, review, msg, state.setdefault("todos", {}))
             elif refs & set(box.get("superseded", [])):
                 subject = str(msg["Subject"])
                 answer = mail.compose(cfg, subject if subject.lower().startswith("re:") else f"Re: {subject}",
@@ -346,9 +367,10 @@ def decisions(text: str | None) -> dict | None:
     return None
 
 
-def handle(cfg: dict, review: dict, msg) -> tuple:
+def handle(cfg: dict, review: dict, msg, open_todos: dict) -> tuple:
     """One reply to the current review mail: a session reads it, the program executes, the confirmation is composed.
-    The items' states in review follow; the record is kept in runs/<time>-review/."""
+    The items' states in review, and the todos the reply closes (in state's todos), follow; the record is kept in
+    runs/<time>-review/."""
     ws = cfg["memory"]["workspace"]
     run_dir = session.new_run_dir(cfg["paths"]["runs"], "-review")
     staged = {it["id"]: it for it in staged_items(cfg)[0]}
@@ -359,7 +381,10 @@ def handle(cfg: dict, review: dict, msg) -> tuple:
         items.append({"n": i["n"], "card": i["id"], "state": i["state"] if actual else "changed",
                       "diff": "\n".join(it["diff"]) if it else "",
                       "staged": it["text"] if actual and i["state"] == "pending" else ""})
-    write_json(run_dir / "input.json", {"reply": mail.reply_text(msg), "items": items})
+    still_open = {t["id"]: t for t in open_todos.get("open", [])}
+    mailed = [{"id": tid, "text": still_open[tid]["text"] if tid in still_open else "",
+               "state": "open" if tid in still_open else "closed"} for tid in review.get("todos", [])]
+    write_json(run_dir / "input.json", {"reply": mail.reply_text(msg), "items": items, "todos": mailed})
     prompt = session.render(PROMPT.read_text(encoding="utf-8"), input=run_dir / "input.json")
     (run_dir / "prompt.md").write_text(prompt, encoding="utf-8")
 
@@ -367,6 +392,7 @@ def handle(cfg: dict, review: dict, msg) -> tuple:
     res = session.launch(cfg, run_dir, prompt, cfg["mail"]["timeout_minutes"])
     events = gate.after(gate.history(ws), start)
     answer = decisions(session.final_text(res["output"])) if res["status"] == "ok" else None
+    closed = {}
     if answer is None:
         why = res["status"] if res["status"] != "ok" else "解读结果里没有决定"
         results, note = {}, f"没能读懂这封回复（{why}），这次什么都没执行，请再回复一次。"
@@ -375,15 +401,37 @@ def handle(cfg: dict, review: dict, msg) -> tuple:
     else:
         sha = {card: it["sha256"] for card, it in staged.items()}
         results, note = execute(cfg, review, answer["decisions"], sha), str(answer.get("message") or "")
+        closed = close_todos(review, answer["decisions"], open_todos)
     subject = f"Re: {review['subject']}"
-    text, page = confirmation(cfg, review, results, note, subject)
+    text, page = confirmation(cfg, review, results, note, subject, closed, open_todos)
     (run_dir / "report.md").write_text(text, encoding="utf-8")
     write_json(run_dir / "meta.json", {"reply": str(msg["Message-ID"]).strip(), "status": res["status"],
                                        "session_id": res["session_id"], "events": len(events), "decisions": answer,
-                                       "results": results})
+                                       "results": results, "todos": closed})
     counts = Counter(outcome for outcome, _ in results.values())
-    line = "处理了一封回复：" + ("，".join(f"{OUTCOMES[o]} {counts[o]}" for o in OUTCOMES if counts[o]) or note)
+    done = [*(f"{OUTCOMES[o]} {counts[o]}" for o in OUTCOMES if counts[o]),
+            *([f"关掉待办 {sum(1 for ok, _ in closed.values() if ok)}"] if any(ok for ok, _ in closed.values()) else [])]
+    line = "处理了一封回复：" + ("，".join(done) or note)
     return mail.compose(cfg, subject, text, page, reply_to=msg), line
+
+
+def close_todos(review: dict, decided: list, open_todos: dict) -> dict[str, tuple[bool, str]]:
+    """The reply's decisions on the todos this mail listed: {id: (closed, what happened)}."""
+    actions = {"done": "done", "dismiss": "dismissed"}
+    out = {}
+    for d in decided:
+        if not isinstance(d, dict) or not isinstance(d.get("todo"), str):
+            continue
+        tid, action = d["todo"].strip().upper(), d.get("action")
+        if tid not in review.get("todos", []):
+            out[tid] = (False, "不是这封邮件里列的事")
+        elif action not in actions:
+            out[tid] = (False, str(d.get("note") or "没看出是已处理还是不管，保持待处理"))
+        elif todos.close(open_todos, tid, actions[action], " ".join(str(d.get("quote") or "").split())[:200]):
+            out[tid] = (True, todos.OUTCOMES[actions[action]])
+        else:
+            out[tid] = (False, "已经关掉了")
+    return out
 
 
 def modify(engine: Workspace, item: dict, edits, quote) -> str | None:
@@ -482,9 +530,10 @@ def _execute_locked(engine, review, decided, staged):
     return results
 
 
-def confirmation(cfg: dict, review: dict, results: dict, note: str, subject: str = "") -> tuple[str, str]:
+def confirmation(cfg: dict, review: dict, results: dict, note: str, subject: str = "",
+                 closed: dict | None = None, open_todos: dict | None = None) -> tuple[str, str]:
     """The answer in the review thread (plain text and rendered HTML): what took effect (modified cards with their
-    final text), what was dropped, what stays pending and why, and what is still waiting."""
+    final text), what was dropped, what stays pending and why, the todos closed, and what is still waiting."""
     by_n = {i["n"]: i for i in review["items"]}
 
     def name(n: int) -> str:
@@ -515,12 +564,19 @@ def confirmation(cfg: dict, review: dict, results: dict, note: str, subject: str
             out.append(f"{OUTCOMES[o]}：\n" + "\n".join(f"- {name(n)}" + (f"：{d}" if d else "") for n, d in items))
             rows = "".join(f"<li>{name_html(n)}" + (f"：{MD.renderInline(d)}" if d else "") + "</li>" for n, d in items)
             html_parts.append(f"<p><strong>{OUTCOMES[o]}</strong>：</p><ul>{rows}</ul>")
+    for ok, label in ((True, "关掉的待办"), (False, "没关掉的待办")):
+        if rows := [f"{tid}（{what}）" for tid, (done_, what) in (closed or {}).items() if done_ is ok]:
+            out.append(f"{label}：{'、'.join(rows)}")
+            html_parts.append(f"<p><strong>{label}</strong>：{html.escape('、'.join(rows))}</p>")
     if note:
         out.append(note)
         html_parts.append(MD.render(note))
     left = [f"#{i['n']}" for i in review["items"] if i["state"] == "pending"]
-    tail = (f"还有 {len(left)} 处待审：{'、'.join(left)}。直接回复这封邮件继续。" if left
-            else "这封审阅邮件里的改动都处理完了。")
+    still = [t["id"] for t in (open_todos or {}).get("open", []) if t["id"] in review.get("todos", [])]
+    tail = "".join([*([f"还有 {len(left)} 处待审：{'、'.join(left)}。" if left else "这封审阅邮件里的改动都处理完了。"]
+                       if review["items"] else []),
+                     *([f"还有 {len(still)} 件事待处理：{'、'.join(still)}。"] if still else []),
+                     *(["直接回复这封邮件继续。"] if left or still else [])])
     out.append(tail)
     html_parts.append(f"<p>{html.escape(tail)}</p>")
     return "\n\n".join(out) + "\n", html_page(subject, "\n".join(html_parts))

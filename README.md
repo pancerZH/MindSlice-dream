@@ -8,7 +8,7 @@ A nightly "dream" for a MindSlice workspace (default `~/mindslice`). The script 
 
 ```bash
 uv sync                      # installs mindslice>=0.2.9 and markdown-it-py>=3.0 in .venv
-cp config.example.toml config.toml   # then edit workspace, watch.repos, etc.; config.toml stays on this machine and is not committed
+cp config.example.toml config.toml   # then edit workspace, [watch] (scan, repos, exclude), etc.; config.toml stays on this machine and is not committed
 uv run pytest                # fake harness: no real LLM calls, never touches ~/mindslice
 ```
 
@@ -21,9 +21,9 @@ uv run mindslice-dream run --force     # starts a session whatever the gate says
 uv run mindslice-dream --config other.toml run   # use another config (e.g. one pointing at a workspace copy)
 ```
 
-Configuration lives in the local `config.toml` (template: `config.example.toml`): the workspace, the write mode (default `stage`: every write is staged for review via email, `mindslice diff` or `/mindslice:review`), the repositories to watch, the address review emails go to, and the agy command and timeout.
+Configuration lives in the local `config.toml` (template: `config.example.toml`): the workspace, the write mode (default `stage`: every write is staged for review via email, `mindslice diff` or `/mindslice:review`), the repositories to watch (every git repo one level below a `scan` directory, plus `repos`, less `exclude`; a new repo is watched from its first night), the address review emails go to, and the agy command and timeout.
 
-Each run's output goes to `runs/<YYYYMMDD-HHMMSS>/`: `input.json`, `prompt.md`, `stdout.log` / `stderr.log`, `report.md` (the dream's report, followed by the drop proposals and the script's checks), `drops.json` (when it proposed any) and `meta.json` (status, trigger reasons, problems, resume command). `runs/latest.md` points to the latest report; `state.json` holds the checkpoint, which only advances when the checks pass.
+Each run's output goes to `runs/<YYYYMMDD-HHMMSS>/`: `input.json`, `prompt.md`, `stdout.log` / `stderr.log`, `report.md` (the dream's report, followed by the open todos, the drop proposals and the script's checks), `drops.json` and `todos.json` (when the dream wrote any) and `meta.json` (status, trigger reasons, problems, resume command). `runs/latest.md` points to the latest report; `state.json` holds the checkpoint, which only advances when the checks pass.
 
 ## Try it on a copy first
 
@@ -42,8 +42,8 @@ uv run mindslice -w ~/mindslice history --limit 10               # no [dream] wr
 
 Set `[mail] to` in `config.toml` to your own address (e.g. a plus address of the sending account, `<account>+dream@gmail.com`) to turn it on. Sending and receiving use the Gmail account file that `account` points to (news-agent's `smtp.toml`; only its host, port, username and password are used).
 
-- After the nightly run, if staging holds dream changes or the run did not succeed, one email is sent: one entry per change, with its number, card and reason, followed by the run report. The per-card diffs are left out unless `[mail] attach_diff = true`, which sends them as an attachment. It is not resent if the pending changes are exactly the same as in the previous email.
-- Reply to the email directly, giving numbers and what to do, e.g. "approve all", "approve 1-5, discard 6", "3: change X to Y, then approve". Anything not mentioned stays pending.
+- After the nightly run, if staging holds dream changes, a todo is open, or the run did not succeed, one email is sent: one entry per change, with its number, card and reason, followed by the run report. The per-card diffs are left out unless `[mail] attach_diff = true`, which sends them as an attachment. It is not resent if the pending changes are exactly the same as in the previous email and the run added no todo.
+- Reply to the email directly, giving numbers and what to do, e.g. "approve all", "approve 1-5, discard 6", "3: change X to Y, then approve", "T3 done, T5 ignore". Anything not mentioned stays pending.
 - A timer fetches replies every 10 minutes: an agy session turns the reply into a decision for each number, the program carries them out (an amendment patches the staged version first, then applies it), and a confirmation is sent in the same thread, with the final text of any amended card.
 - Only replies that quote the review email, were sent from this account (Gmail's "Sent" label), and have the `to` address as both sender and recipient are accepted. Changes that have changed since the email was sent are not acted on.
 
@@ -53,6 +53,15 @@ uv run mindslice-dream mail --send   # send a review email for the dream's stage
 ```
 
 Each processed reply leaves `runs/<time>-review/`: `input.json` (the reply text and the changes), `prompt.md`, the two logs, `report.md` (the confirmation email's body) and `meta.json` (decisions and results).
+
+## Todos
+
+What the dream finds the user has to do or decide (unclear evidence, contradictions it cannot settle, things that need sudo or a push, choices) goes to `runs/<id>/todos.json`, not into the report. The program numbers them `T1`, `T2`, ..., keeps the open ones in `state.json` and lists them in the report, so in every review email, until they are closed: reply "T3 done" or "T5 ignore", or use the command below. The dream closes one it verifies as resolved, with the evidence; the ones the user lets go are passed to it, and it raises them no more. While a todo listed in the current email is open, the mail timer keeps checking for replies.
+
+```bash
+uv run mindslice-dream todos                                     # the open todos
+uv run mindslice-dream todos --close T3 --why "<what was done>"  # done; add --dismiss to let it go
+```
 
 ## Whole-card drop proposals
 

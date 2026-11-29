@@ -16,9 +16,11 @@ first_run_days = 1               # 还没有 checkpoint 时，只把最近这么
 exclude_prefixes = ["invest/"]   # 由别的流程审阅的卡，dream 不碰（例如 news-agent 的 invest/*）
 max_card_chars = 5000            # 正文（摘要 + 条目）超过这么多字符的卡列进 input.json 的 oversized，由 dream 拆分或精简
 
-# HEAD 变了就触发；这些路径也写进 input.json，供核对状态卡
+# 关注的仓库：HEAD 变了就触发；这些路径也写进 input.json，供核对状态卡
 [watch]
-repos = []   # 例如 ["~/code/my-project", "~/code/my-other-project"]
+scan = []      # 这些目录下一层的 git 仓库都关注，新建的仓库当晚起就关注，例如 ["~/code"]
+repos = []     # 另外要关注的仓库，例如 ["~/elsewhere/my-project"]
+exclude = []   # 不关注的仓库（scan 扫到的也算）
 
 # 邮件审阅（PLAN 第 10 节）：to 为空就不发邮件。夜间运行后把 dream 暂存的改动发到 to，回复邮件即可批准、放弃或修改
 [mail]
