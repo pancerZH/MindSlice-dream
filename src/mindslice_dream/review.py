@@ -453,6 +453,10 @@ def conflict_text(conflict: dict, numbers: dict[str, int]) -> str:
         target = conflict.get("target", "")
         n = numbers.get(gate.card_path(target))
         return f"它引用的 {target}" + (f"（#{n}）" if n else " ") + "还没生效，要一起批准"
+    if conflict.get("reason") == "precondition":  # the live card changed after the dream staged this change
+        n = numbers.get(gate.card_path(conflict.get("address") or ""))
+        return (f"暂存之后这张卡又被改过（{conflict.get('detail')}），这处改动是照旧版本写的，批准不了，"
+                f"只能放弃（回复「#{n} 放弃」）")
     return conflict.get("detail") or conflict.get("reason") or "冲突"
 
 

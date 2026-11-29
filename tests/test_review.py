@@ -235,6 +235,17 @@ def test_a_reply_to_a_superseded_mail_gets_a_note(cfg, ws, box, monkeypatch):
     assert "已经被更新的一封取代" in text(box.received()[-1])
 
 
+def test_a_change_whose_card_was_edited_since_staging_says_it_can_only_be_discarded(cfg, ws, box, monkeypatch):
+    runner.run(cfg)
+    ms(ws, "write", "projects/demo/status", "--op", "append", "--content", "- Live edit.", "--reason", "a session")
+    reply(box, box.received()[0], "2 批准")
+    reviewer(cfg, monkeypatch, {"n": 2, "action": "approve"})
+    review.poll(cfg)
+    assert "projects/demo/status" in staged(ws)
+    assert "- #2 projects/demo/status：没生效：暂存之后这张卡又被改过（expected " in text(box.received()[-1])
+    assert "批准不了，只能放弃（回复「#2 放弃」）" in text(box.received()[-1])
+
+
 def test_a_card_is_not_applied_without_the_new_card_it_extends(cfg, ws, box, monkeypatch):
     ms(ws, "write", "projects/demo/base", "--title", "Base", "--summary", "A new base card.", "--content", "- b",
        "--stage", "--reason", "[dream] split out")
