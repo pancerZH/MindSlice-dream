@@ -1,4 +1,5 @@
 import json
+import re
 import sys
 from email.message import EmailMessage
 from email.utils import make_msgid
@@ -126,15 +127,15 @@ def test_the_same_pending_changes_are_mailed_once_unless_asked(cfg, box):
 def test_a_reply_is_carried_out_and_confirmed(cfg, ws, box, monkeypatch):
     runner.run(cfg)
     [mailed] = box.received()
-    answer = reply(box, mailed, "1 放弃。\n2：把 committed in abc1234 改成 committed and pushed in abc1234 再批准\n\n-- \nMe")
-    reviewer(cfg, monkeypatch, {"n": 1, "action": "discard", "quote": "1 放弃"},
+    answer = reply(box, mailed, "1 批准。\n2：把 committed in abc1234 改成 committed and pushed in abc1234 再批准\n\n-- \nMe")
+    reviewer(cfg, monkeypatch, {"n": 1, "action": "approve", "quote": "1 批准"},
              {"n": 2, "action": "modify", "quote": "2：把 committed in abc1234 改成 committed and pushed in abc1234 再批准",
               "edits": [{"old": "committed in abc1234", "new": "committed and pushed in abc1234"}]})
-    assert review.poll(cfg) == ["处理了一封回复：修改后生效 1，已放弃 1"]
+    assert review.poll(cfg) == ["处理了一封回复：已生效 1，修改后生效 1"]
 
     # the session got the user's words only, and the staged text it patches
     task = seen(cfg)
-    assert task["reply"] == "1 放弃。\n2：把 committed in abc1234 改成 committed and pushed in abc1234 再批准"
+    assert task["reply"] == "1 批准。\n2：把 committed in abc1234 改成 committed and pushed in abc1234 再批准"
     assert [(i["n"], i["state"]) for i in task["items"]] == [(1, "pending"), (2, "pending")]
     assert "- State: the fix is committed in abc1234." in task["items"][1]["staged"]
 
@@ -149,27 +150,36 @@ def test_a_reply_is_carried_out_and_confirmed(cfg, ws, box, monkeypatch):
     assert confirm["In-Reply-To"] == answer["Message-ID"] and str(mailed["Message-ID"]) in confirm["References"]
     body = text(confirm)
     assert "修改后生效：#2 projects/demo/status，最终文本：" in body and "committed and pushed in abc1234" in body
-    assert "已放弃：#1 projects/demo/notes" in body and "这封审阅邮件里的改动都处理完了。" in body
+    assert "已生效：#1 projects/demo/notes" in body and "这封审阅邮件里的改动都处理完了。" in body
     confirm_html = confirm.get_body(("html",)).get_content()
     assert "<strong>修改后生效</strong>" in confirm_html and "<blockquote>" in confirm_html
     assert "<li>State: the fix is committed and pushed in abc1234.</li>" in confirm_html
     assert [i["state"] for i in gate.load_state(cfg["paths"]["state"])["mail"]["review"]["items"]] == [
-        "discarded", "modified"]
+        "applied", "modified"]
     logins = box.logins
     assert review.poll(cfg) == [] and box.logins == logins  # nothing left to review: no IMAP connection
 
 
-def test_a_reply_is_carried_out_once(cfg, ws, box, monkeypatch):
-    runner.run(cfg)
-    reply(box, box.received()[0], "1 批准，2 先放着")
+def test_one_write_calls_changes_go_in_or_out_together(cfg, ws, box, monkeypatch):
+    runner.run(cfg)  # the fake's --also call appends to the status card and creates the notes card split out of it
+    [mailed] = box.received()
+    assert gate.load_state(cfg["paths"]["state"])["mail"]["review"]["groups"] == [[1, 2]]
+    assert "#1、#2 是 dream 的同一次写入（拆分、合并，或连同要改的链接），要一起批准或一起放弃" in text(mailed)
+    reply(box, mailed, "1 批准，2 先放着")
     reviewer(cfg, monkeypatch, {"n": 1, "action": "approve"}, {"n": 2, "action": "pending", "note": "用户说先放着"})
-    assert review.poll(cfg) == ["处理了一封回复：已生效 1，保持待审 1"]
-    assert staged(ws) == ["projects/demo/status"]
+    assert review.poll(cfg) == ["处理了一封回复：保持待审 2"]
+    assert staged(ws) == ["projects/demo/notes", "projects/demo/status"]
     body = text(box.received()[-1])
-    assert "已生效：#1 projects/demo/notes" in body and "保持待审：\n- #2 projects/demo/status：用户说先放着" in body
-    assert "还有 1 处待审：#2。直接回复这封邮件继续。" in body
+    assert ("保持待审：\n- #1 projects/demo/notes：#1、#2 是同一次写入，要一起批准或一起放弃，这次都没执行\n"
+            "- #2 projects/demo/status：用户说先放着") in body
+    assert "还有 2 处待审：#1、#2。直接回复这封邮件继续。" in body
     count = len(box.messages)
-    assert review.poll(cfg) == [] and len(box.messages) == count
+    assert review.poll(cfg) == [] and len(box.messages) == count  # the same reply is carried out once
+
+    reply(box, mailed, "全部放弃")
+    reviewer(cfg, monkeypatch, {"n": 1, "action": "discard"}, {"n": 2, "action": "discard"})
+    assert review.poll(cfg) == ["处理了一封回复：已放弃 2"]
+    assert staged(ws) == [] and "已放弃：#1 projects/demo/notes、#2 projects/demo/status" in text(box.received()[-1])
 
 
 @pytest.mark.parametrize("trap", ["not sent from the account", "another sender", "another thread", "a forward"])
@@ -238,12 +248,18 @@ def test_a_reply_to_a_superseded_mail_gets_a_note(cfg, ws, box, monkeypatch):
 def test_a_change_whose_card_was_edited_since_staging_says_it_can_only_be_discarded(cfg, ws, box, monkeypatch):
     runner.run(cfg)
     ms(ws, "write", "projects/demo/status", "--op", "append", "--content", "- Live edit.", "--reason", "a session")
-    reply(box, box.received()[0], "2 批准")
-    reviewer(cfg, monkeypatch, {"n": 2, "action": "approve"})
+    reply(box, box.received()[0], "全部批准")
+    reviewer(cfg, monkeypatch, {"n": 1, "action": "approve"}, {"n": 2, "action": "approve"})
     review.poll(cfg)
-    assert "projects/demo/status" in staged(ws)
-    assert "- #2 projects/demo/status：没生效：暂存之后这张卡又被改过（expected " in text(box.received()[-1])
-    assert "批准不了，只能放弃（回复「#2 放弃」）" in text(box.received()[-1])
+    assert staged(ws) == ["projects/demo/notes", "projects/demo/status"]  # the new card does not go in without #2
+    body = text(box.received()[-1])
+    assert "- #1 projects/demo/notes：没生效：和 #2 是同一次写入，要一起生效" in body
+    assert "- #2 projects/demo/status：没生效：暂存之后这张卡又被改过（expected " in body
+    assert "批准不了，只能放弃（回复「#1、#2 放弃」）" in body
+    # the next review mail says so up front
+    review.send_now(cfg)
+    assert re.search(r"#2 暂存之后这张卡又被改过（expected \w+, found \w+），这处改动是照旧版本写的，批准不了，"
+                     r"只能放弃（回复「#1、#2 放弃」）。", text(box.received()[-1]))
 
 
 def test_a_card_is_not_applied_without_the_new_card_it_extends(cfg, ws, box, monkeypatch):
@@ -259,6 +275,29 @@ def test_a_card_is_not_applied_without_the_new_card_it_extends(cfg, ws, box, mon
     assert staged(ws) == ["projects/demo/base", "projects/demo/child"]
     assert "- #2 projects/demo/child：没生效：它引用的 @overlay/projects/demo/base（#1）还没生效，要一起批准" in text(
         box.received()[-1])
+
+
+def test_deleted_text_no_other_card_has_is_listed(cfg, ws, box):
+    ms(ws, "write", "projects/demo/plan", "--title", "Plan", "--summary", "The demo plan and its results.",
+       "--content", "- Step one: measure the baseline on the old parser.\n- Result: the baseline reached 0.913 on the "
+       "held-out set.\n- Result: the cache halves the cold start to 41 ms.\n- See [[projects/demo/status]].",
+       "--reason", "setup")
+    # a split that moves one result to a new card, drops the other and rewords nothing else
+    Path(ws.parent / "batch.json").write_text(json.dumps([{
+        "id": "projects/demo/plan-results", "op": "create", "title": "Plan results", "summary": "Results of the plan.",
+        "content": "- The baseline reached 0.913 on the held-out set.", "reason": "[dream] split out"}]))
+    ms(ws, "write", "projects/demo/plan", "--op", "patch", "--edit", "- Result: the baseline reached 0.913 on the "
+       "held-out set.\n- Result: the cache halves the cold start to 41 ms.\n", "- Results: [[projects/demo/plan-results]].\n",
+       "--also", str(ws.parent / "batch.json"), "--stage", "--reason", "[dream] split the results out")
+    items = {it["id"]: it for it in review.staged_items(cfg)[0]}
+    assert items["projects/demo/plan"]["lost"] == ["Result: the cache halves the cold start to 41 ms."]
+    assert items["projects/demo/plan-results"]["lost"] == []
+    assert review.send_now(cfg).startswith("sent: ")
+    body = text(box.received()[-1])
+    assert ("#1 projects/demo/plan（改 @overlay 现行版本）\n   split the results out\n"
+            "   删掉或大改、别的卡里找不到原文的内容：\n   · Result: the cache halves the cold start to 41 ms.") in body
+    assert ('<div class="lost">删掉或大改、别的卡里找不到原文的内容：<ul><li>Result: the cache halves the cold start to 41 ms.</li>'
+            in box.received()[-1].get_body(("html",)).get_content())
 
 
 def test_the_diff_leaves_out_what_the_engine_adds_to_a_copied_card(cfg, ws):

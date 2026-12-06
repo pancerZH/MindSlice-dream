@@ -90,7 +90,7 @@
 - 只有整张重写才用 replace：正文写进文件，用 `--content-file <文件>`，并带上读卡时拿到的 sha256（`--if-match <sha256>`）。replace 替换整段正文，没写进去的语句就丢了。
 - 追加语句用 append：`--op append --content '- ...'`。
 - 新卡用 create；取代旧卡时带 `--supersedes <旧地址>`，并把旧卡里仍然成立的内容写进新卡。
-- 一次调整涉及多张卡时（合并、拆分、rebase，连同随之要改的反向链接），把其余的写入放进一个 JSON 列表，用一次 `ms write <第一张的 id> ... --also <file.json>` 提交：要么全部生效，要么都不生效。成员形如 `{"id": "...", "op": "patch", "edits": [{"old": "...", "new": "..."}]}` 或 `{"id": "...", "op": "replace", "content": "...", "if_match": "..."}`，引用写成 `@alias/path`；每个成员写自己的 reason（`"reason": "[dream] ..."`），说明这张卡改了什么，不写就沿用这次调用的。
+- 一次调整涉及多张卡时（合并、拆分、rebase，连同随之要改的反向链接），把其余的写入放进一个 JSON 列表，用一次 `ms write <第一张的 id> ... --also <file.json>` 提交：要么全部生效，要么都不生效。用户审阅时，同一次调用改的卡只能一起批准或一起放弃，所以只把必须一起生效的写入放进同一次调用，互不相干的改动分开提交。成员形如 `{"id": "...", "op": "patch", "edits": [{"old": "...", "new": "..."}]}` 或 `{"id": "...", "op": "replace", "content": "...", "if_match": "..."}`，引用写成 `@alias/path`；每个成员写自己的 reason（`"reason": "[dream] ..."`），说明这张卡改了什么，不写就沿用这次调用的。
 - patch 的旧文本对不上、replace 的 sha256 不符，说明卡刚被别的会话改过：跳过，留到下次，记进报告。
 - `<id>` 是卡在 overlay 里的相对路径，例如 `projects/x/status`。改一张只存在于只读 slice 里的卡时，引擎会在 @overlay 里存一份改过的副本，取代原卡。跨 slice 的链接写成 `[[@alias/path]]`。
 - 沿用原卡的语言和写法；一张卡只讲一个主题。

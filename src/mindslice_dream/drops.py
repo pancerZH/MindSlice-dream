@@ -6,7 +6,9 @@ import json
 from datetime import date
 from pathlib import Path
 
-from . import gate, session
+from mindslice import Workspace
+
+from . import coverage, gate, session
 
 FILE = "drops.json"
 
@@ -86,10 +88,23 @@ def facts(cfg: dict, cards: list[str]) -> dict[str, dict]:
             for c, aliases in held.items() if aliases}
 
 
+def lost(cfg: dict, drops: list[dict]) -> dict[str, list[str]]:
+    """What dropping each card would lose (decision 21): its lines that no other card has, once everything staged is
+    approved, and that its "move first" list does not cover."""
+    ws = cfg["memory"]["workspace"]
+    with Workspace(ws) as engine, engine._reading():
+        cards = coverage.world(engine, ws, engine.diff()["items"])
+    return {d["card"]: coverage.unique(cards[d["card"]][0], cards, skip=d["card"], also=[m["text"] for m in d["migrate"]])
+            for d in drops if d["card"] in cards}
+
+
 def refresh(cfg: dict, drops: dict) -> tuple[dict, dict]:
     """The proposals still open (a card no mount holds any more was dropped or deleted), and their facts."""
     found = facts(cfg, [d["card"] for d in drops.get("pending", [])])
-    return {**drops, "pending": [d for d in drops.get("pending", []) if d["card"] in found]}, found
+    pending = [d for d in drops.get("pending", []) if d["card"] in found]
+    for card, lines in lost(cfg, pending).items():
+        found[card]["unique"] = lines
+    return {**drops, "pending": pending}, found
 
 
 def section(drops: dict, found: dict, refused: list[str]) -> str:
@@ -108,6 +123,10 @@ def section(drops: dict, found: dict, refused: list[str]) -> str:
                   f"  - 理由：{d['reason']}",
                   f"  - 依据：{'；'.join(d['evidence'])}"]
         lines += [f"  - 删前挪走：「{m['text']}」→ `{m['to']}`" for m in d["migrate"]]
+        if f.get("unique"):
+            shown, more = coverage.listed(f["unique"])
+            lines.append("  - 别的卡里找不到原文、「删前挪走」也没列的内容（删卡前确认不要了）：")
+            lines += [f"    - {x}" for x in shown] + ([f"    - （另有 {more} 行）"] if more else [])
         lines.append(f"  - 还链接它的卡：{'、'.join(f'`{a}`' for a in f['linked_from']) or '无'}")
         if f["extended_by"]:
             lines.append(f"  - 扩展它的卡（不先处理，bake --drop 会拒绝）：{'、'.join(f'`{a}`' for a in f['extended_by'])}")

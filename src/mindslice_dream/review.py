@@ -17,7 +17,7 @@ from markdown_it import MarkdownIt
 from mindslice import MindSliceError, Workspace
 from mindslice.model.card import qualify_refs
 
-from . import gate, mail, session, todos
+from . import coverage, gate, mail, session, todos
 
 PROMPT = Path(__file__).resolve().parents[2] / "prompts" / "review.md"
 REVIEW_PREFIX = "[dream-review]"
@@ -59,6 +59,8 @@ hr { border: none; border-top: 1px solid #e5e7eb; margin: 20px 0; }
 .num { font-weight: 700; color: #2563eb; margin-right: 4px; }
 .src { color: #6b7280; font-size: 13px; }
 .reason { margin: 4px 0 0 22px; color: #374151; }
+.lost { margin: 4px 0 0 22px; color: #9a3412; font-size: 14px; }
+.lost ul { margin: 2px 0; }
 """
 
 
@@ -80,9 +82,10 @@ def mount_dirs(ws: Path) -> dict[str, Path]:
     return {m["alias"]: (ws / m["path"]).resolve() for m in mounts}
 
 
-def card_diff(ws: Path, item: dict, catalogs) -> tuple[str, list[str], int]:
+def card_diff(ws: Path, item: dict, catalogs) -> tuple[str, list[str], int, list[str]]:
     """How a staged card differs from the live one: (where it comes from, changed lines, lines whose only change is
-    a link the engine qualified with a slice prefix when it copied the card into @overlay)."""
+    a link the engine qualified with a slice prefix when it copied the card into @overlay, the live lines it removes
+    or rewrites)."""
     rel = item["id"]
     try:
         meta, new = parse_card((ws / "staging" / f"{rel}.md").read_text(encoding="utf-8"))
@@ -100,8 +103,8 @@ def card_diff(ws: Path, item: dict, catalogs) -> tuple[str, list[str], int]:
         else:
             source, base, old = "新卡", {}, []
     except (OSError, KeyError, ValueError):  # a staged delete, a slice mounted from an archive, ...
-        return item["change"], item["diff"].splitlines(), 0
-    lines = []
+        return item["change"], item["diff"].splitlines(), 0, []
+    lines, removed = [], []
     for k in FIELDS:
         was, now = base.get(k), meta.get(k)
         if k == "supersedes" and origin:
@@ -116,28 +119,31 @@ def card_diff(ws: Path, item: dict, catalogs) -> tuple[str, list[str], int]:
             folded += sum(a != b for a, b in zip(old[i1:i2], new[j1:j2]))
         else:
             lines += [f"-{x}" for x in old[i1:i2]] + [f"+{x}" for x in new[j1:j2]]
-    return source, lines, folded
+            removed += old[i1:i2]
+    return source, lines, folded, removed
 
 
 def staged_items(cfg: dict) -> tuple[list[dict], int]:
     """The dream's pending changes in staging, one per card, and the number of other pending changes."""
     ws = cfg["memory"]["workspace"]
     with Workspace(ws) as engine, engine._reading():
-        return _staged_items(ws, engine.diff()["items"], engine.index.catalogs())
+        pending = engine.diff()["items"]
+        return _staged_items(ws, pending, engine.index.catalogs(), coverage.world(engine, ws, pending))
 
 
-def _staged_items(ws, pending, catalogs):
+def _staged_items(ws, pending, catalogs, cards):
     items = []
     for it in pending:
         reasons = [c.get("reason") or "" for c in it.get("changes", [])]
         if not reasons or not all(r.startswith(gate.DREAM_PREFIXES) for r in reasons):
             continue  # staged by another flow (news-agent's invest/*, a session's change to an always-loaded card)
-        source, diff, folded = card_diff(ws, it, catalogs)
+        source, diff, folded, removed = card_diff(ws, it, catalogs)
         refs = it.get("references", {})
         items.append({"id": it["id"], "address": it["address"], "sha256": it["staged_sha256"],
                       "change_ids": it.get("change_ids", []), "text": staged_text(ws, it["id"]),
                       "create": it["change"] == "create", "source": source, "reasons": list(dict.fromkeys(reasons)),
-                      "diff": diff, "folded": folded, "refs": refs.get("extends", []) + refs.get("supersedes", [])})
+                      "diff": diff, "folded": folded, "refs": refs.get("extends", []) + refs.get("supersedes", []),
+                      "conflict": it.get("conflict"), "lost": coverage.unique(removed, cards)})
     return items, len(pending) - len(items)
 
 
@@ -147,6 +153,30 @@ def staged_text(ws: Path, card: str) -> str:
         return "\n".join(parse_card((ws / "staging" / f"{card}.md").read_text(encoding="utf-8"))[1])
     except (OSError, ValueError):
         return ""
+
+
+def grouped(items: list[dict], recorded: list[list[str]]) -> list[list[int]]:
+    """The items one staged write call changed together (decision 20), as lists of numbers: a split, a merge, links
+    fixed with them. Items sharing a call are joined, so a card that two calls changed joins both groups."""
+    root = list(range(len(items) + 1))
+
+    def find(n: int) -> int:
+        while root[n] != n:
+            n = root[n]
+        return n
+
+    for ids in recorded:
+        ns = [n for n, it in enumerate(items, 1) if set(it["change_ids"]) & set(ids)]
+        for n in ns[1:]:
+            root[find(n)] = find(ns[0])
+    groups = {}
+    for n in range(1, len(items) + 1):
+        groups.setdefault(find(n), []).append(n)
+    return [g for g in groups.values() if len(g) > 1]
+
+
+def numbered(ns: list[int]) -> str:
+    return "、".join(f"#{n}" for n in ns)
 
 
 def dependencies(items: list[dict]) -> dict[int, list[int]]:
@@ -169,15 +199,27 @@ def reasons(it: dict) -> list[str]:
     return [text for r in it["reasons"] if (text := r.split("]", 1)[1].strip())]
 
 
+LOST = "删掉或大改、别的卡里找不到原文的内容"
+
+
 def listed(n: int, it: dict) -> str:
-    """One change in the mail: number, card, where it comes from and what the dream says it changed."""
-    return "\n".join([f"#{n} {it['id']}（{it['source']}）", *(f"   {r}" for r in reasons(it))])
+    """One change in the mail: number, card, where it comes from, what the dream says it changed and the old lines
+    it deletes or rewrites whose text no card keeps (decision 21)."""
+    lines = [f"#{n} {it['id']}（{it['source']}）", *(f"   {r}" for r in reasons(it))]
+    if it.get("lost"):
+        shown, more = coverage.listed(it["lost"])
+        lines += [f"   {LOST}：", *(f"   · {x}" for x in shown), *([f"   （另有 {more} 行）"] if more else [])]
+    return "\n".join(lines)
 
 
 def listed_html(n: int, it: dict) -> str:
     head = (f'<div><span class="num">#{n}</span><code>{html.escape(it["id"])}</code> '
             f'<span class="src">（{html.escape(it["source"])}）</span></div>')
     body = "".join(f'<p class="reason">{MD.renderInline(r)}</p>' for r in reasons(it))
+    if it.get("lost"):
+        shown, more = coverage.listed(it["lost"])
+        rows = "".join(f"<li>{MD.renderInline(x)}</li>" for x in shown) + (f"<li>另有 {more} 行</li>" if more else "")
+        body += f'<div class="lost">{LOST}：<ul>{rows}</ul></div>'
     return f'<div class="item">{head}{body}</div>'
 
 
@@ -197,8 +239,8 @@ def howto(items: bool, todos_open: bool) -> tuple[str, str]:
     return "\n".join(examples), tail
 
 
-def review_mail(run_id: str, status: str, items: list[dict], others: int, report: str,
-                diffs: bool = False, todos_open: int = 0) -> tuple[str, str, str, tuple[str, str] | None]:
+def review_mail(run_id: str, status: str, items: list[dict], others: int, report: str, diffs: bool = False,
+                todos_open: int = 0, groups: list[list[int]] = ()) -> tuple[str, str, str, tuple[str, str] | None]:
     """Subject, plain text, rendered HTML and, with diffs, the attachment (file name, text) of the mail that lists
     the pending changes by number and says how to close the open todos (the report lists them), or reports a failed
     run. The per-card diffs go only into the attachment."""
@@ -230,8 +272,15 @@ def review_mail(run_id: str, status: str, items: list[dict], others: int, report
             attachment = (f"dream-{run_id}-diff.txt", "\n\n".join(diff_text(n, it) for n, it in enumerate(items, 1)) + "\n")
             head.append(f"每处改动的 diff 在附件 {attachment[0]} 里。")
             html_parts.append(f"<p>每处改动的 diff 在附件 <code>{html.escape(attachment[0])}</code> 里。</p>")
-        for n, deps in dependencies(items).items():
-            line = f"#{n} 依赖 {'、'.join(f'#{d}' for d in deps)}：要一起批准，只批准 #{n} 的话它会保持待审。"
+        group_of = {n: g for g in groups for n in g}
+        warns = [f"#{n} 暂存之后这张卡又被改过（{it['conflict']}），这处改动是照旧版本写的，批准不了，"
+                 f"只能放弃（回复「{numbered(group_of.get(n, [n]))} 放弃」）。"
+                 for n, it in enumerate(items, 1) if it.get("conflict")]
+        warns += [f"{numbered(g)} 是 dream 的同一次写入（拆分、合并，或连同要改的链接），要一起批准或一起放弃；"
+                  "只处理其中几处的话，这几处都保持待审。" for g in groups]
+        warns += [f"#{n} 依赖 {numbered(deps)}：要一起批准，只批准 #{n} 的话它会保持待审。"
+                  for n, deps in dependencies(items).items()]
+        for line in warns:
             head.append(line)
             html_parts.append(f'<div class="warn">{html.escape(line)}</div>')
     if others:
@@ -268,8 +317,9 @@ def notify(cfg: dict, run_id: str, status: str, report: Path | None, force: bool
         if status == "ok" and (not (items or open_todos) or (not force and not new_todos and same)):
             return "not needed"
         text = report.read_text(encoding="utf-8") if report and report.exists() else ""
+        groups = grouped(items, state.get("groups", []))
         subject, body, page, attachment = review_mail(
-            run_id, status, items, others, text, cfg["mail"].get("attach_diff", False), len(open_todos))
+            run_id, status, items, others, text, cfg["mail"].get("attach_diff", False), len(open_todos), groups)
         msg = mail.compose(cfg, subject, body, page, attachment=attachment)
         mail.send(cfg, msg)
     except Exception as e:
@@ -282,7 +332,7 @@ def notify(cfg: dict, run_id: str, status: str, report: Path | None, force: bool
                          "items": [{"n": n, "id": it["id"], "sha256": it["sha256"], "change_ids": it["change_ids"],
                                     "state": "pending"}
                                    for n, it in enumerate(items, 1)],
-                         "todos": open_todos}
+                         "groups": groups, "todos": open_todos}
         gate.save_state(cfg["paths"]["state"], state)
     return f"sent: {subject}"
 
@@ -448,7 +498,7 @@ def modify(engine: Workspace, item: dict, edits, quote) -> str | None:
     return None
 
 
-def conflict_text(conflict: dict, numbers: dict[str, int]) -> str:
+def conflict_text(conflict: dict, numbers: dict[str, int], group_of: dict[int, list[int]]) -> str:
     if conflict.get("reason") == "dependency":
         target = conflict.get("target", "")
         n = numbers.get(gate.card_path(target))
@@ -456,7 +506,7 @@ def conflict_text(conflict: dict, numbers: dict[str, int]) -> str:
     if conflict.get("reason") == "precondition":  # the live card changed after the dream staged this change
         n = numbers.get(gate.card_path(conflict.get("address") or ""))
         return (f"暂存之后这张卡又被改过（{conflict.get('detail')}），这处改动是照旧版本写的，批准不了，"
-                f"只能放弃（回复「#{n} 放弃」）")
+                f"只能放弃（回复「{numbered(group_of.get(n, [n]))} 放弃」）")
     return conflict.get("detail") or conflict.get("reason") or "冲突"
 
 
@@ -477,7 +527,9 @@ def execute(cfg: dict, review: dict, decided: list, staged: dict[str, str]) -> d
 
 def _execute_locked(engine, review, decided, staged):
     by_n = {i["n"]: i for i in review["items"]}
-    results, approve, discard, modified = {}, {}, {}, set()
+    groups = review.get("groups", [])
+    group_of = {n: g for g in groups for n in g}
+    results, wanted, edits, modified = {}, {}, {}, set()
     counts = Counter(d["n"] for d in decided if isinstance(d, dict) and type(d.get("n")) is int)
     for d in decided:
         item = by_n.get(d["n"]) if isinstance(d, dict) and type(d.get("n")) is int else None
@@ -490,18 +542,33 @@ def _execute_locked(engine, review, decided, staged):
             results[n] = ("skipped", "同一编号出现多个决定，请重新回复")
         elif item["id"] not in staged or staged[item["id"]] != item["sha256"]:
             results[n] = ("skipped", "发信后暂存版本变过，或者已在别处处理，请以最新的审阅邮件为准")
-        elif action == "approve":
-            approve[item["id"]] = n
-        elif action == "discard":
-            discard[item["id"]] = n
-        elif action == "modify":
-            if error := modify(engine, item, d.get("edits"), d.get("quote")):
-                results[n] = ("pending", f"没改成：{error}")
-            else:
-                approve[item["id"]] = n
-                modified.add(n)
+        elif action in ("approve", "discard", "modify"):
+            wanted[n] = "discard" if action == "discard" else "approve"
+            if action == "modify":
+                edits[n] = d
         else:
             results[n] = ("pending", str(d.get("note") or ""))
+
+    def hold(n: int, why: str) -> None:
+        """#n stays pending, and the rest of its group with it: one write call's changes go in or out together."""
+        wanted.pop(n, None)
+        results[n] = ("pending", why)
+        for m in group_of.get(n, []):
+            if wanted.pop(m, None):
+                results[m] = ("pending", f"没生效：和 #{n} 是同一次写入，要一起生效")
+
+    for g in groups:  # decided alike, or not at all
+        if len({wanted.get(n) for n in g if by_n[n]["state"] == "pending"}) > 1:
+            for n in g:
+                if wanted.pop(n, None):
+                    results[n] = ("pending", f"{numbered(g)} 是同一次写入，要一起批准或一起放弃，这次都没执行")
+    for n, d in edits.items():
+        if n not in wanted:
+            continue
+        if error := modify(engine, by_n[n], d.get("edits"), d.get("quote")):
+            hold(n, f"没改成：{error}")
+        else:
+            modified.add(n)
 
     numbers = {i["id"]: i["n"] for i in review["items"]}
     snapshot = engine.diff()
@@ -510,24 +577,31 @@ def _execute_locked(engine, review, decided, staged):
         n = numbers.get(it["id"])
         if n in modified:
             by_n[n]["change_ids"] = it.get("change_ids", [])
-    while approve or discard:
+    while wanted:
+        approve = {by_n[n]["id"]: n for n, a in wanted.items() if a == "approve"}
+        discard = [by_n[n]["id"] for n, a in wanted.items() if a == "discard"]
         try:
-            engine.review(list(approve), list(discard), revision=revision)
+            engine.review(list(approve), discard, revision=revision)
         except MindSliceError as exc:
             held = {}
             for conflict in exc.details.get("conflicts", []):
                 path = gate.card_path(conflict.get("address") or "")
                 if path in approve:
-                    held.setdefault(path, []).append(conflict_text(conflict, numbers))
+                    held.setdefault(approve[path], []).append(conflict_text(conflict, numbers, group_of))
             if not held:
-                results.update((n, ("pending", str(exc))) for n in [*approve.values(), *discard.values()])
+                results.update((n, ("pending", str(exc))) for n in wanted)
                 break
-            for path, details in held.items():
-                results[approve.pop(path)] = ("pending", "没生效：" + "；".join(details))
+            for n in held:
+                wanted.pop(n)
+            for n, details in held.items():
+                hold(n, "没生效：" + "；".join(details))
         else:
-            results.update((n, ("modified" if n in modified else "applied", "")) for n in approve.values())
-            results.update((n, ("discarded", "")) for n in discard.values())
+            results.update((n, ("modified" if n in modified else "applied" if a == "approve" else "discarded", ""))
+                           for n, a in wanted.items())
             break
+    for n in modified:
+        if results[n][0] == "pending":
+            results[n] = ("pending", f"{results[n][1]}（按回复改好的版本留在暂存里）")
     for n, (outcome, _) in results.items():
         if outcome in HANDLED:
             by_n[n]["state"] = outcome

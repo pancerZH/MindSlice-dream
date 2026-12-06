@@ -13,8 +13,10 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
+GROUPS = "groups.jsonl"  # written by the guard: the cards each staged multi-card call changed (decision 20)
 # what a run directory keeps; the session's scratch files in work/ (and anything else) are deleted after the run
-RUN_RECORD = {"input.json", "prompt.md", "stdout.log", "stderr.log", "report.md", "drops.json", "todos.json", "meta.json"}
+RUN_RECORD = {"input.json", "prompt.md", "stdout.log", "stderr.log", "report.md", "drops.json", "todos.json", GROUPS,
+              "meta.json"}
 
 # variables a parent harness leaks into children; without them the child starts a standalone session
 STRIP_PREFIXES = ("ANTIGRAVITY_", "CLAUDE_CODE_", "CODEX_", "MINDSLICE_PLUGIN_", "PLUGIN_")
@@ -53,8 +55,10 @@ def clean_env(workspace: Path, tag: str) -> dict:
 def install_guard(cfg: dict, run_dir: Path, write: bool) -> None:
     """The `mindslice` the session gets, first on its PATH and named in the dream prompt: guard.py run by this
     Python, which has the package and the engine, then the configured CLI. Deleted with the run's other files."""
-    policy = {"cli": str(cfg["memory"]["mindslice"]), "write": write, "stage": cfg["dream"]["mode"] == "stage",
-              "exclude": list(cfg["dream"]["exclude_prefixes"])}
+    stage = cfg["dream"]["mode"] == "stage"
+    policy = {"cli": str(cfg["memory"]["mindslice"]), "write": write, "stage": stage,
+              "exclude": list(cfg["dream"]["exclude_prefixes"]), "workspace": str(cfg["memory"]["workspace"]),
+              "groups": str(run_dir / GROUPS) if write and stage else None}
     path = run_dir / GUARD
     path.parent.mkdir()
     path.write_text(f"#!{sys.executable}\nimport sys\n\nfrom mindslice_dream.guard import main\n\n"

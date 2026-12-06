@@ -31,6 +31,8 @@ def proposal(card: str, **extra) -> dict:
 def test_proposals_are_checked_and_listed_with_what_dropping_touches(cfg, baked, monkeypatch):
     ms(baked, "write", "projects/demo/ext", "--title", "Ext", "--summary", "Refines the old card.", "--content", "- More.",
        "--extends", "@demo/projects/demo/old", "--reason", WHY)
+    ms(baked, "write", "projects/demo/old", "--op", "append", "--content", "- The rewrite saved 41 ms per call.",
+       "--reason", WHY)
     monkeypatch.setenv("FAKE_DROPS", json.dumps([
         proposal("@demo/projects/demo/old", migrate=[{"text": "Done long ago.", "to": "projects/demo/topic"}]),
         proposal("projects/demo/other", evidence=[]),
@@ -48,6 +50,9 @@ def test_proposals_are_checked_and_listed_with_what_dropping_touches(cfg, baked,
     section = report[report.index("## 可以整张删掉的卡（程序整理）"):report.index("## 脚本检查")]
     assert f"- `projects/demo/old`（@demo；{pending['run']} 提出）" in section
     assert "删前挪走：「Done long ago.」→ `projects/demo/topic`" in section
+    # what no other card has and the move list leaves out: not the summary (ext's says it), "Done long ago." (to be
+    # moved) or "A copy." (too short to judge)
+    assert "别的卡里找不到原文、「删前挪走」也没列的内容（删卡前确认不要了）：\n    - The rewrite saved 41 ms per call.\n  - 还链接" in section
     # the slice's topic card still links to it, but the @overlay copy that replaced it does not
     assert "还链接它的卡：`@demo/projects/demo/other`\n" in section
     assert "扩展它的卡（不先处理，bake --drop 会拒绝）：`@overlay/projects/demo/ext`" in section

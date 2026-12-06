@@ -41,6 +41,10 @@ def test_ok_run_advances_the_checkpoint(cfg, ws):
     run_dir = Path(meta["run_dir"])
     # only the run record stays: the session's work/ (batch.json) and the stray notes.txt are gone
     assert {p.name for p in run_dir.iterdir()} == session.RUN_RECORD - {"drops.json", "todos.json"}  # no proposals or todos this time
+    # the guard recorded the --also call, which changed two cards, as one group: the review takes it as a whole
+    [group] = [json.loads(line) for line in (run_dir / session.GROUPS).read_text().splitlines()]
+    assert group["cards"] == ["projects/demo/notes", "projects/demo/status"]
+    assert [e["change_id"] for e in events[1:]] == group["change_ids"] and state["groups"] == [group["change_ids"]]
     report = (cfg["paths"]["runs"] / "latest.md").read_text()
     assert report.startswith("# Dream 报告") and "## 脚本检查" in report and "checkpoint 已推进" in report
     prompt = (run_dir / "prompt.md").read_text()
@@ -52,6 +56,17 @@ def test_ok_run_advances_the_checkpoint(cfg, ws):
     assert seen["cwd"] == str(run_dir / "work")
     assert seen["ms"] == seen["path_mindslice"] == guard
     assert seen["env"] == {"MINDSLICE_PLUGIN_ISOLATE": "1", "MINDSLICE_WORKSPACE": str(ws), "PYTHONDONTWRITEBYTECODE": "1"}
+
+
+def test_groups_are_kept_while_one_of_their_changes_is_staged(cfg, ws, tmp_path):
+    runner.run(cfg)
+    [ids] = gate.load_state(cfg["paths"]["state"])["groups"]
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / session.GROUPS).write_text('not json\n{"change_ids": ["a", "b"]}\n')  # neither is staged
+    assert runner.kept_groups(cfg, run_dir, [ids]) == [ids]
+    ms(ws, "apply")
+    assert runner.kept_groups(cfg, run_dir, [ids]) == []
 
 
 @pytest.mark.parametrize("mode, why", [
@@ -126,7 +141,7 @@ def test_timeout_stops_the_session_and_tidies_up(cfg, monkeypatch):
     meta = runner.run(cfg)
     assert meta["status"] == "timeout"
     assert gone(session_output(meta)[0]["pid"])
-    assert {p.name for p in Path(meta["run_dir"]).iterdir()} == session.RUN_RECORD - {"drops.json", "todos.json"}
+    assert {p.name for p in Path(meta["run_dir"]).iterdir()} == session.RUN_RECORD - {"drops.json", "todos.json", session.GROUPS}
 
 
 def test_processes_left_by_the_session_are_stopped(cfg, monkeypatch):

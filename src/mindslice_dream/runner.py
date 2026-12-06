@@ -103,6 +103,25 @@ def script_section(status: str, events: list[dict], problems: list, warnings: li
     return "\n".join(lines) + "\n"
 
 
+def kept_groups(cfg: dict, run_dir: Path, recorded: list[list[str]]) -> list[list[str]]:
+    """state.json's groups after a run (decision 20): the change ids of each staged call that changed several cards,
+    the earlier runs' and this run's (written by guard.py), while one of them is still staged."""
+    groups = list(recorded)
+    path = run_dir / session.GROUPS
+    for line in path.read_text(encoding="utf-8").splitlines() if path.exists() else []:
+        try:
+            ids = json.loads(line)["change_ids"]
+        except (ValueError, KeyError, TypeError):
+            continue
+        if isinstance(ids, list) and all(isinstance(i, str) for i in ids):
+            groups.append(ids)
+    try:
+        staged = {c for it in gate.mindslice_json(cfg, "diff")["items"] for c in it.get("change_ids", [])}
+    except RuntimeError:
+        return groups
+    return [g for g in groups if staged & set(g)]
+
+
 def run(cfg: dict, force: bool = False, dry_run: bool = False) -> dict:
     if dry_run:
         state = gate.load_state(cfg["paths"]["state"])
@@ -163,7 +182,8 @@ def dream(cfg: dict, force: bool) -> dict:
 
     last_run = {"status": status, "at": started, "run_id": run_dir.name}
     gate.save_state(paths["state"], (gate.next_state(state, task, after) if status == "ok" else state) | {
-        "last_run": last_run, "drops": open_drops, "todos": open_todos})
+        "last_run": last_run, "drops": open_drops, "todos": open_todos,
+        "groups": kept_groups(cfg, run_dir, state.get("groups", []))})
     engine = subprocess.run([cfg["memory"]["mindslice"], "--version"], capture_output=True, text=True).stdout.strip()
     meta = {"run_id": run_dir.name, "started": started, "finished": session.now_iso(), "status": status,
             "triggers": task["triggers"], "full_sweep": task["full_sweep"], "mode": mode, "engine": engine,
