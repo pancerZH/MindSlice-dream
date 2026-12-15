@@ -43,11 +43,11 @@ wheels = [
 
 [[package]]
 name = "mindslice"
-version = "0.2.13"
+version = "0.2.14"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/31/5c/a6f54ff136379bfd8eb3d903ac5f75c0e5effa118ec4fbbc4131b183ea40/mindslice-0.2.13.tar.gz", hash = "sha256:702f4c25cc8056af0ce6395c9e52309c3b16b3a27214d001dbf6ee0b4dbcf846", size = 261472, upload-time = "2026-12-12T03:10:24.885Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/84/b4/7c28f5d0540913e82bcdf7c07af06b85049a26f492a4543efbf5bb0ac981/mindslice-0.2.14.tar.gz", hash = "sha256:6f14da059eb861329278d980242018566594823a6a5540c7c657e92a82b5742d", size = 268213, upload-time = "2026-12-15T00:43:20.955Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/73/1e/d87c368599e49b504c611c30b39d178e0d5b164bb73c2336f7c4e02be6e8/mindslice-0.2.13-py3-none-any.whl", hash = "sha256:6d08d737216592175a4ee42351a99ec7933e4d714506744d347fdd524b54c3a3", size = 161193, upload-time = "2026-12-12T03:10:23.585Z" },
+    { url = "https://files.pythonhosted.org/packages/38/c1/d1c7eac978ea8ee2dff680ff2b3f9d92b142aae0cd2679a048d345216fa4/mindslice-0.2.14-py3-none-any.whl", hash = "sha256:212a0496644d1711875c8d0b31c554bf9942922d90bbb7fe9dc6ef5c65ca66b5", size = 165156, upload-time = "2026-12-15T00:43:19.464Z" },
 ]
 
 [[package]]
